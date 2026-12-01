@@ -21,7 +21,8 @@ body{font-family:'Malgun Gothic',sans-serif;background:var(--bg);
  calc(14px + env(safe-area-inset-top)) 18px 14px;font-size:18px;
  font-weight:700;display:flex;align-items:center;gap:10px}
 #home header img{width:26px;height:26px;border-radius:6px}
-#books{padding:14px}
+#books,#arts{padding:14px}
+.bk .new{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;margin-left:6px;border-radius:9px;background:var(--acc);color:#fff;vertical-align:2px}
 /* ---- 서재 탭 (읽는 중 / 서고 / 요청) — 4단계 라이브러리 ---- */
 #tabs{display:flex;background:var(--deep);padding:0 8px;gap:2px}
 #tabs button{flex:1;border:0;background:none;color:#cbbfdc;font-size:14px;
@@ -140,6 +141,7 @@ body{font-family:'Malgun Gothic',sans-serif;background:var(--bg);
    font-size:17px;cursor:pointer" title="설정">⚙</button></header>
  <nav id="tabs">
   <button data-t="read" class="on">읽는 중</button>
+  <button data-t="art">글<span id="artn"></span></button>
   <button data-t="lib">서고</button>
   <button data-t="req">요청<span id="reqn"></span></button>
  </nav>
@@ -149,6 +151,12 @@ body{font-family:'Malgun Gothic',sans-serif;background:var(--bg);
    <option value="prog">진행률순</option></select></div>
   <div id="books"><div class="spin">목록 불러오는 중…</div></div>
   <div id="hint"></div>
+ </div>
+ <div class="tab" id="t_art">
+  <div class="tbar"><select id="artsort" aria-label="글 정렬">
+   <option value="recent">최근 순 (새 글·최근 연 글)</option><option value="title">제목순</option>
+   <option value="prog">진행률순</option></select></div>
+  <div id="arts"><div class="spin">목록 불러오는 중…</div></div>
  </div>
  <div class="tab" id="t_lib">
   <div class="tbar"><input id="libq" type="search" placeholder="서고 검색 — 제목·폴더 이름"
@@ -216,21 +224,35 @@ function saveSetup() {
 }
 
 let autoOpened = false;
-function renderBooks(d, fromCache) {
-  const bx = document.getElementById("books");
-  bx.innerHTML = "";
-  LIST = d;
-  const hid = hiddenSet();
-  const all = (d.info || (d.books || []).map(n => ({name: n}))).slice();
-  const items = all.filter(it => !hid.has(it.name));
-  sortItems(items);
-  items.forEach(it => {
-    const wrap = document.createElement("div");
-    wrap.className = "bkw";
-    const el = document.createElement("button");
-    el.className = "bk";
-    const nm = String(it.name).replace(/[<>&]/g, "");
-    let sub = "";
+// Fokus Reader(크롬 확장)가 보낸 글 — src 가 fokus-reader/… 인 평문 책. [글] 탭에 따로 모은다
+const isArt = it => String(it.src || "").indexOf("fokus-reader/") === 0;
+// 글이 이 폰에 처음 보인 시각 — 서버 목록엔 올린 시각이 없어서 '새 글' 순서·표시에 씀
+function artSeen(arts) {
+  let sn = {};
+  try { sn = JSON.parse(localStorage.getItem("fvSeen") || "{}"); } catch (e) {}
+  const now = Date.now(), live = new Set(arts.map(a => a.name));
+  let ch = false;
+  arts.forEach(a => { if (!sn[a.name]) { sn[a.name] = now; ch = true; } });
+  Object.keys(sn).forEach(k => { if (!live.has(k)) { delete sn[k]; ch = true; } });   // 지워진 글은 잊음
+  if (ch) try { localStorage.setItem("fvSeen", JSON.stringify(sn)); } catch (e) {}
+  return sn;
+}
+function mkCard(it, art) {
+  const wrap = document.createElement("div");
+  wrap.className = "bkw";
+  const el = document.createElement("button");
+  el.className = "bk";
+  const nm = String(it.name).replace(/[<>&]/g, "");
+  let sub = "", badge = "";
+  if (art) {
+    if (it.count) {
+      if (it.pos != null) {
+        const pct = Math.min(100, Math.round((Math.floor(it.pos) + 1) / it.count * 100));
+        sub = pct >= 100 ? "✓ 다 읽음 · " + it.count + "문단" : "📖 " + pct + "% 읽음 · " + it.count + "문단";
+      } else sub = it.count + "문단";
+    }
+    if (!it._opened) badge = '<span class="new">새 글</span>';
+  } else {
     if (it.count) {
       if (it.pos != null) {
         const pn = Math.floor(it.pos);  // pos는 소수(문단+비율)일 수 있음
@@ -240,20 +262,44 @@ function renderBooks(d, fromCache) {
             + "문단 (" + pct + "%)";
       } else sub = it.count + "문단 · 북마크 없음";
     }
-    if (it.pending)
-      sub += (sub ? " · " : "") + "☁ PC 반영 대기 " + it.pending + "건";
-    const chip = it.kind === "plain" ? '<span class="chip plain">평문</span>'
+    badge = it.kind === "plain" ? '<span class="chip plain">평문</span>'
       : it.kind === "xlat" ? '<span class="chip xlat">번역</span>' : "";
-    el.innerHTML = "📖 " + nm + chip + (sub ? "<small>" + sub + "</small>" : "");
-    const del = document.createElement("button");
-    del.className = "bkdel"; del.innerHTML = "삭제<small>읽는 중에서</small>";
-    del.title = "읽는 중 목록에서 지우기"; del.setAttribute("aria-label", nm + " 지우기");
-    del.tabIndex = -1;
-    del.onclick = ev => { ev.stopPropagation(); removeBook(it, true); };
-    wrap.append(del, el);
-    swipeRow(wrap, el, () => openBook(it.name));
-    bx.appendChild(wrap);
-  });
+  }
+  if (it.pending)
+    sub += (sub ? " · " : "") + "☁ PC 반영 대기 " + it.pending + "건";
+  el.innerHTML = (art ? "📰 " : "📖 ") + nm + badge + (sub ? "<small>" + sub + "</small>" : "");
+  const del = document.createElement("button");
+  del.className = "bkdel"; del.innerHTML = "삭제<small>" + (art ? "폰에서" : "읽는 중에서") + "</small>";
+  del.title = (art ? "글 목록" : "읽는 중 목록") + "에서 지우기"; del.setAttribute("aria-label", nm + " 지우기");
+  del.tabIndex = -1;
+  del.onclick = ev => { ev.stopPropagation(); removeBook(it, true); };
+  wrap.append(del, el);
+  swipeRow(wrap, el, () => openBook(it.name));
+  return wrap;
+}
+function renderBooks(d, fromCache) {
+  const bx = document.getElementById("books"), ax = document.getElementById("arts");
+  bx.innerHTML = ""; ax.innerHTML = "";
+  LIST = d;
+  const hid = hiddenSet();
+  const all = (d.info || (d.books || []).map(n => ({name: n}))).slice();
+  const items = all.filter(it => !hid.has(it.name));
+  const books = items.filter(it => !isArt(it)), arts = items.filter(isArt);
+  sortItems(books);
+  // 글: 최근 순 = 처음 보인 시각과 마지막으로 연 시각 중 늦은 쪽
+  const sn = artSeen(all.filter(isArt));
+  let op = {};
+  try { op = JSON.parse(localStorage.getItem("fvOpened") || "{}"); } catch (e) {}
+  arts.forEach(a => { a._opened = !!op[a.name]; a._t = Math.max(sn[a.name] || 0, op[a.name] || 0); });
+  const am = localStorage.getItem("fvArtSort") || "recent";
+  const pr = it => it.count && it.pos != null ? (Math.floor(it.pos) + 1) / it.count : -1;
+  arts.sort((a, b) => am === "title" ? coll.compare(a.name, b.name)
+    : am === "prog" ? (pr(b) - pr(a)) || coll.compare(a.name, b.name)
+    : (b._t - a._t) || coll.compare(a.name, b.name));
+  books.forEach(it => bx.appendChild(mkCard(it, false)));
+  arts.forEach(it => ax.appendChild(mkCard(it, true)));
+  const nNew = arts.filter(a => !a._opened).length;
+  document.getElementById("artn").innerHTML = nNew ? '<span class="bdg">' + nNew + "</span>" : "";
   const nh = all.length - items.length;
   if (nh > 0) {                                   // 이 폰에서만 숨긴 책
     const h = document.createElement("div"); h.id = "hidn";
@@ -262,9 +308,12 @@ function renderBooks(d, fromCache) {
     b.onclick = () => { localStorage.removeItem("fvHidden"); renderBooks(LIST, true); };
     h.appendChild(b); bx.appendChild(h);
   }
-  if (!(d.books || []).length)
+  if (!books.length && !nh)
     bx.innerHTML = '<div class="spin">아직 업로드된 책이 없습니다 — ' +
-                   "PC에서 [☁ 업로드]</div>";
+                   "PC에서 [☁ 업로드]" + (arts.length ? " (Reader 글은 [글] 탭에)" : "") + "</div>";
+  if (!arts.length)
+    ax.innerHTML = '<div class="spin">아직 글이 없습니다 — PC의 Fokus Reader 보관함에 ' +
+                   "글을 저장하면 자동으로 여기 올라옵니다</div>";
   const last = localStorage.getItem("ebookShellLast");
   if (last && !autoOpened && (d.books || []).includes(last)) {
     autoOpened = true; openBook(last);
@@ -340,7 +389,11 @@ function hideLocal(name) {
 }
 async function removeBook(it, swiped) {
   const nm = it.name;
-  let msg = "『" + nm + "』을(를) 읽는 중 목록에서 지울까요?\n\n"
+  let msg = isArt(it)
+    ? "『" + nm + "』을(를) 글 목록에서 지울까요?\n\n"
+      + "폰의 사본만 지워집니다 — PC의 Fokus Reader 보관함에는 남아 있고, "
+      + "보관함에서 글을 고치거나 [📖 Viewer로]를 누르면 다시 올라옵니다."
+    : "『" + nm + "』을(를) 읽는 중 목록에서 지울까요?\n\n"
     + "폰에 올라간 사본만 지워집니다 — PC의 책·교정은 그대로이고, "
     + "PC에서 다시 [☁ 업로드]하면 돌아옵니다.";
   if (it.pending) msg += "\n\n⚠ 아직 PC에 반영되지 않은 수정 " + it.pending
@@ -573,6 +626,13 @@ const sortSel = document.getElementById("sortsel");
 sortSel.value = localStorage.getItem("fvSort") || "recent";
 sortSel.onchange = () => {
   localStorage.setItem("fvSort", sortSel.value);
+  if (LIST) renderBooks(LIST, true);
+};
+
+const artSel = document.getElementById("artsort");
+artSel.value = localStorage.getItem("fvArtSort") || "recent";
+artSel.onchange = () => {
+  localStorage.setItem("fvArtSort", artSel.value);
   if (LIST) renderBooks(LIST, true);
 };
 
