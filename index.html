@@ -120,6 +120,14 @@ body{font-family:'Malgun Gothic',sans-serif;background:var(--bg);
  border:0;border-radius:10px;background:var(--acc);color:#fff;cursor:pointer}
 #err{color:#c04545;font-size:13px;min-height:18px;margin-top:8px}
 .spin{color:var(--tx2);padding:24px;text-align:center;font-size:14px}
+#vload{position:absolute;left:0;right:0;top:42%;text-align:center;color:var(--tx2);
+ font-size:15px;padding:0 24px;pointer-events:none}
+#view #fr{position:relative}
+#vnew{display:none;position:fixed;left:12px;right:12px;bottom:18px;z-index:60;background:var(--deep);
+ color:#fff;border-radius:12px;padding:12px 14px;font-size:14px;align-items:center;gap:10px;
+ justify-content:space-between}
+#vnew.on{display:flex}
+#vnew button{border:0;border-radius:8px;background:var(--acc);color:#fff;padding:8px 12px;font-size:14px}
 </style></head><body>
 
 <div class="pg" id="setup">
@@ -180,6 +188,8 @@ body{font-family:'Malgun Gothic',sans-serif;background:var(--bg);
 <div class="pg" id="view">
  <!-- screen-wake-lock·autoplay는 기본 허용 범위가 'self'라 크로스오리진
       iframe(GAS 검수 페이지)에 명시적으로 넘겨줘야 '화면 꺼짐 방지'가 산다 -->
+ <div id="vload"></div>
+ <div id="vnew">PC에서 새 버전이 올라왔습니다 <button onclick="bReload()">새로 열기</button></div>
  <iframe id="fr" src="about:blank"
    allow="clipboard-write; screen-wake-lock; autoplay"></iframe>
  <button id="back" title="탭: 현재 기능 · 길게: 서재 ↔ 원문 보기 전환">⌂</button>
@@ -403,6 +413,7 @@ async function removeBook(it, swiped) {
   if (localStorage.getItem("ebookShellLast") === nm) localStorage.removeItem("ebookShellLast");
   try {
     await gas({op: "remove", book: nm, force: it.pending ? 1 : 0});
+    bDel(nm);
     toast("🗑 『" + nm + "』을(를) 지웠습니다");
   } catch (e) {
     const m = String(e.message || e);
@@ -439,6 +450,7 @@ async function loadList() {
     if (d.err) throw new Error(d.err);
     localStorage.setItem("ebookShellList", JSON.stringify(d));   // 다음에 즉시
     renderBooks(d, false);                          // 최신본으로 갱신
+    setTimeout(() => bPrefetch(d), 1500);
   } catch (e) {   // 실패 — 캐시가 있으면 그대로 두고, 없으면 GAS 목록으로 폴백
     if (cached && (cached.books || cached.info)) return;
     bx.innerHTML = '<div class="spin">목록 API 실패(' +
@@ -453,24 +465,193 @@ async function loadList() {
   }
 }
 
-function openBook(b) {
+// ══ 폰에 저장해 둔 책 — 저장본을 바로 띄우고 새 버전은 뒤에서 확인 ══════════
+//   IndexedDB fvBooks: ui{id,html,ver}(공유 편집 화면) · books{name,data,ver,t}(책 데이터)
+//   GAS op:'book' {uiv,dv} → 버전이 다른 것만 내려온다 + q(위치·수정 큐·북마크·하이라이트).
+//   옛 GAS(재배포 전)거나 옛 방식 책이면 예전처럼 GAS 페이지를 연다.
+const BK_KEEP = 30, BK_PRE = 5;
+let _db = null;
+function bdb() {
+  return _db || (_db = new Promise((ok, no) => {
+    const r = indexedDB.open("fvBooks", 1);
+    r.onupgradeneeded = () => {
+      r.result.createObjectStore("ui", {keyPath: "id"});
+      r.result.createObjectStore("books", {keyPath: "name"});
+    };
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => { _db = null; no(r.error); };
+  }));
+}
+async function bdo(store, mode, fn) {              // 저장소 요청 1건
+  const d = await bdb();
+  return new Promise((ok, no) => {
+    const t = d.transaction(store, mode), q = fn(t.objectStore(store));
+    t.oncomplete = () => ok(q && q.result);
+    t.onerror = t.onabort = () => no(t.error);
+  });
+}
+const bGet = (s, k) => bdo(s, "readonly", o => o.get(k)).catch(() => null);
+const bPut = (s, v) => bdo(s, "readwrite", o => o.put(v)).catch(() => {});
+const bDel = k => bdo("books", "readwrite", o => o.delete(k)).catch(() => {});
+async function bPrune(names) {                     // 서버에서 사라진 책·오래된 저장본 정리
+  const ks = await bdo("books", "readonly", o => o.getAllKeys()).catch(() => []);
+  let op = {};
+  try { op = JSON.parse(localStorage.getItem("fvOpened") || "{}"); } catch (e) {}
+  const live = new Set(names);
+  const keep = ks.filter(k => live.has(k)).sort((a, b) => (op[b] || 0) - (op[a] || 0));
+  const drop = ks.filter(k => !live.has(k)).concat(keep.slice(BK_KEEP));
+  for (const k of drop) if (!BK || BK.name !== k) await bDel(k);
+}
+const noBookOp = () => Date.now() - (+localStorage.getItem("fvNoBook") || 0) < 600000;
+// 서버와 맞추기 → {ui, book, q, changed(책 내용이 바뀜), legacy}
+async function bSync(name) {
+  const ui = await bGet("ui", "ui"), bk = await bGet("books", name);
+  let d;
+  try {
+    d = await gas({op: "book", book: name, uiv: ui ? ui.ver : "", dv: bk ? bk.ver : ""});
+  } catch (e) {
+    if (/알 수 없는 op/.test(String(e.message))) {
+      localStorage.setItem("fvNoBook", Date.now()); return {legacy: true};
+    }
+    throw e;
+  }
+  if (d.gone || d.legacy) { await bDel(name); return d; }
+  const r = {ui: ui, book: bk, q: d.q || {}, changed: false};
+  if (d.ui != null) { r.ui = {id: "ui", html: d.ui, ver: d.uiv}; await bPut("ui", r.ui); }
+  if (d.data != null) {
+    r.changed = !!bk && bk.data !== d.data;        // 다시 올렸을 뿐 내용이 같으면 그대로
+    r.book = {name: name, data: d.data, ver: d.dv, t: Date.now()};
+    await bPut("books", r.book);
+  }
+  return r;
+}
+// 책 화면이 서버에 하는 요청을 셸이 대신 보낸다(google.script.run 자리).
+//   열 때 네 번 하던 조회(위치·수정분·북마크·하이라이트)는 q 하나로 답한다.
+const BRIDGE = '<script>(function(){function R(ok,no){return{' +
+  'withSuccessHandler:function(f){return R(f,no)},withFailureHandler:function(f){return R(ok,f)},' +
+  'apiCall:function(s){parent.edApi(window.__bk,s).then(function(r){ok&&ok(r)},' +
+  'function(e){no&&no(e)})}}}window.google={script:{run:R()}};})();<\/script>';
+function bHtml(ui, book, id) {                     // GAS doGet의 조립과 같은 순서
+  const h = ui.html.split("__TITLE__").join(esc(book.name))
+    .split("__GASURL__").join(cfg.url).split("__GASKEY__").join(cfg.key);
+  const k = h.indexOf("<script");
+  return (h.slice(0, k) + "<script>window.__bk=" + id + "<\/script>" + BRIDGE + h.slice(k))
+    .split("__DATA__").join(book.data.split("</").join("<\\/"));
+}
+let BK = null, bkSeq = 0, bkUrl = null;            // 지금 열린 책 {id,name,sync,stale,ed}
+function bShow(ui, book) {
+  if (bkUrl) URL.revokeObjectURL(bkUrl);
+  edWin = null; BK.shown = true; BK.ed = false; BK.used = {};
+  bkUrl = URL.createObjectURL(new Blob([bHtml(ui, book, BK.id)], {type: "text/html;charset=utf-8"}));
+  document.getElementById("fr").src = bkUrl;
+}
+function bLoading(m) {
+  document.getElementById("fr").src = "about:blank";
+  document.getElementById("vload").textContent = m || "";
+}
+window.edApi = async function (id, s) {
+  const b = JSON.parse(s), my = BK, set = b.set !== undefined;
+  if (!my || my.id !== id) return gas(b);          // 책을 닫는 중의 마지막 저장
+  const read = b.op === "get" || ((b.op === "hi" || b.op === "bmk") && !set);
+  if (read) {
+    const slot = b.op === "get" ? "get" : b.op, n = my.used[slot] || 0;
+    if (n < (slot === "get" ? 2 : 1)) {            // 열 때의 조회 — 이미 받은 q로
+      my.used[slot] = n + 1;
+      const q = (await my.sync).q || {};
+      return slot === "get" ? q : {ok: true, [slot]: q[slot] === undefined ? null : q[slot]};
+    }
+  }
+  if (b.op === "edits") {
+    // 저장본이 최신인지 확인되기 전에는 올리지 않는다 — 옛 판 기준 수정이
+    // 서버의 새 수정 큐를 밀어낼 수 있다. 실패하면 책 화면이 10초 뒤 다시 보낸다.
+    try { await my.sync; }
+    catch (e) { my.sync = bCheck(my); await my.sync; }
+    if (my.stale) throw new Error("PC에서 새 버전이 올라왔습니다 — 책을 새로 여세요");
+  }
+  return gas(b);
+};
+async function bCheck(my) {
+  const r = await bSync(my.name);
+  if (r.changed) my.stale = true;
+  return r;
+}
+async function openBook(b) {
   edWin = null;                              // 새 책 로드 — 프레임 핸들 재확보 대기
   wkSet(false);                              // 새 책이 다시 요청할 때까지 해제
+  bBar(false);
   localStorage.setItem("ebookShellLast", b);
   try {                                       // '최근 연 순' 정렬용
     const op = JSON.parse(localStorage.getItem("fvOpened") || "{}");
     op[b] = Date.now(); localStorage.setItem("fvOpened", JSON.stringify(op));
   } catch (e) {}
+  const my = BK = {id: ++bkSeq, name: b, used: {}, stale: false, ed: false, shown: false};
+  bLoading("『" + b + "』 여는 중…");
+  show("view");
+  if (noBookOp()) { openRemote(b); return; }
+  const ui = await bGet("ui", "ui"), bk = await bGet("books", b);
+  if (BK !== my) return;
+  my.sync = bCheck(my);
+  my.sync.catch(() => {});
+  if (ui && bk) bShow(ui, bk);               // 저장본 즉시 표시
+  let r;
+  try { r = await my.sync; }
+  catch (e) {                                 // 오프라인·서버 오류
+    if (BK === my && !my.shown) openRemote(b);
+    return;
+  }
+  if (BK !== my) return;
+  if (r.gone) {
+    localStorage.removeItem("ebookShellLast");
+    toast("서버에서 지워진 책입니다", 3600); goHome(); return;
+  }
+  if (r.legacy) { openRemote(b); return; }
+  if (!my.shown) { bShow(r.ui, r.book); return; }
+  if (r.changed) {                            // PC가 새 판을 올림
+    if (my.ed) bBar(true);                    // 이미 고치는 중이면 묻고, 아니면 바로 교체
+    else { bReload(); toast("PC에서 올린 새 버전으로 바꿨습니다"); }
+  }
+}
+async function bReload() {
+  const my = BK; if (!my) return;
+  bBar(false);
+  const ui = await bGet("ui", "ui"), bk = await bGet("books", my.name);
+  if (BK !== my || !ui || !bk) return;
+  my.stale = false;
+  bShow(ui, bk);
+}
+function bBar(on) { document.getElementById("vnew").classList.toggle("on", on); }
+function openRemote(b) {                      // 예전 방식 — GAS가 만든 페이지
   document.getElementById("fr").src = cfg.url +
     "?book=" + encodeURIComponent(b) + "&key=" + encodeURIComponent(cfg.key);
-  show("view");
+}
+// 아직 안 받은 최근 책·글 몇 개를 목록 화면에서 미리 받아 둔다(하나씩, 책을 열면 중단)
+let preBusy = false;
+async function bPrefetch(d) {
+  if (preBusy || noBookOp() || (navigator.connection && navigator.connection.saveData)) return;
+  preBusy = true;
+  try {
+    const all = d.info || [];
+    await bPrune(d.books || all.map(x => x.name));
+    const arts = all.filter(isArt), books = all.filter(x => !isArt(x));
+    sortItems(books);
+    const sn = artSeen(arts);
+    arts.sort((a, b) => (sn[b.name] || 0) - (sn[a.name] || 0));
+    const want = books.slice(0, BK_PRE).concat(arts.slice(0, BK_PRE)).map(x => x.name);
+    for (const n of want) {
+      if (BK) break;
+      if (await bGet("books", n)) continue;
+      const r = await bSync(n);
+      if (r.legacy && noBookOp()) break;
+    }
+  } catch (e) {} finally { preBusy = false; }
 }
 
 function goHome() {
-  edWin = null;
+  edWin = null; BK = null;
+  bBar(false);
   wkSet(false);                                // 화면 꺼짐 방지도 해제
   localStorage.removeItem("ebookShellLast");   // 자동 재진입 해제
-  document.getElementById("fr").src = "about:blank";
+  bLoading("");
   loadList();
 }
 
@@ -581,6 +762,7 @@ addEventListener("message", e => {
   if (d.ebook !== "ed" && d.ebook !== "edhello") return;
   edWin = e.source;
   if (d.ebook === "ed") {
+    if (d.on && BK) BK.ed = true;                  // 편집을 시작함 — 자동 교체 금지
     const back = document.getElementById("back");
     if (back) back.style.display = d.on ? "none" : "";
   }
