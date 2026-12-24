@@ -469,7 +469,7 @@ async function loadList() {
 //   IndexedDB fvBooks: ui{id,html,ver}(공유 편집 화면) · books{name,data,ver,t}(책 데이터)
 //   GAS op:'book' {uiv,dv} → 버전이 다른 것만 내려온다 + q(위치·수정 큐·북마크·하이라이트).
 //   옛 GAS(재배포 전)거나 옛 방식 책이면 예전처럼 GAS 페이지를 연다.
-const BK_KEEP = 30, BK_PRE = 5;
+const BK_KEEP = 60, PRE_ART = 15, PRE_BOOK = 10;
 let _db = null;
 function bdb() {
   return _db || (_db = new Promise((ok, no) => {
@@ -493,18 +493,22 @@ async function bdo(store, mode, fn) {              // 저장소 요청 1건
 const bGet = (s, k) => bdo(s, "readonly", o => o.get(k)).catch(() => null);
 const bPut = (s, v) => bdo(s, "readwrite", o => o.put(v)).catch(() => {});
 const bDel = k => bdo("books", "readwrite", o => o.delete(k)).catch(() => {});
-async function bPrune(names) {                     // 서버에서 사라진 책·오래된 저장본 정리
+async function bPrune(names, want) {                     // 서버에서 사라진 책·오래된 저장본 정리
   const ks = await bdo("books", "readonly", o => o.getAllKeys()).catch(() => []);
   let op = {};
   try { op = JSON.parse(localStorage.getItem("fvOpened") || "{}"); } catch (e) {}
-  const live = new Set(names);
-  const keep = ks.filter(k => live.has(k)).sort((a, b) => (op[b] || 0) - (op[a] || 0));
+  const live = new Set(names), pre = new Set(want);      // 미리 받을 대상은 지우지 않음
+  const keep = ks.filter(k => live.has(k) && !pre.has(k)).sort((a, b) => (op[b] || 0) - (op[a] || 0));
   const drop = ks.filter(k => !live.has(k)).concat(keep.slice(BK_KEEP));
   for (const k of drop) if (!BK || BK.name !== k) await bDel(k);
 }
 const noBookOp = () => Date.now() - (+localStorage.getItem("fvNoBook") || 0) < 600000;
 // 서버와 맞추기 → {ui, book, q, changed(책 내용이 바뀜), legacy}
-async function bSync(name) {
+const bFly = {};                                   // 받는 중인 책 — 같은 책을 두 번 받지 않게
+function bSync(name) {
+  return bFly[name] || (bFly[name] = bSync1(name).finally(() => { delete bFly[name]; }));
+}
+async function bSync1(name) {
   const ui = await bGet("ui", "ui"), bk = await bGet("books", name);
   let d;
   try {
@@ -624,21 +628,29 @@ function openRemote(b) {                      // 예전 방식 — GAS가 만든
   document.getElementById("fr").src = cfg.url +
     "?book=" + encodeURIComponent(b) + "&key=" + encodeURIComponent(cfg.key);
 }
-// 아직 안 받은 최근 책·글 몇 개를 목록 화면에서 미리 받아 둔다(하나씩, 책을 열면 중단)
+// 아직 안 받은 책·글을 뒤에서 하나씩 미리 받아 둔다(읽는 동안에도 계속).
+//   순서: 안 연 새 글 → 안 연 새 책 → 나머지 최근 글 → 나머지 최근 책
 let preBusy = false;
+function preList(d) {
+  const all = (d.info || []).slice();
+  let op = {};
+  try { op = JSON.parse(localStorage.getItem("fvOpened") || "{}"); } catch (e) {}
+  const arts = all.filter(isArt), books = all.filter(x => !isArt(x)), sn = artSeen(arts);
+  const isNew = x => !op[x.name];
+  const pick = (a, n, t) => a.sort((x, y) => (isNew(y) - isNew(x)) || t(y) - t(x)).slice(0, n);
+  const A = pick(arts, PRE_ART, x => Math.max(sn[x.name] || 0, op[x.name] || 0));
+  const B = pick(books, PRE_BOOK, x => op[x.name] || 0);
+  return [A.filter(isNew), B.filter(isNew), A.filter(x => !isNew(x)), B.filter(x => !isNew(x))]
+    .flat().map(x => x.name);
+}
 async function bPrefetch(d) {
   if (preBusy || noBookOp() || (navigator.connection && navigator.connection.saveData)) return;
   preBusy = true;
   try {
-    const all = d.info || [];
-    await bPrune(d.books || all.map(x => x.name));
-    const arts = all.filter(isArt), books = all.filter(x => !isArt(x));
-    sortItems(books);
-    const sn = artSeen(arts);
-    arts.sort((a, b) => (sn[b.name] || 0) - (sn[a.name] || 0));
-    const want = books.slice(0, BK_PRE).concat(arts.slice(0, BK_PRE)).map(x => x.name);
+    const want = preList(d);
+    await bPrune(d.books || (d.info || []).map(x => x.name), want);
     for (const n of want) {
-      if (BK) break;
+      if (BK && BK.sync) await BK.sync.catch(() => {});   // 지금 여는 책이 먼저
       if (await bGet("books", n)) continue;
       const r = await bSync(n);
       if (r.legacy && noBookOp()) break;
